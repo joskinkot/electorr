@@ -1,8 +1,9 @@
-const api = window.torr
+const api = window.torring
 
 const els = {
   form: document.getElementById('add-form'),
   input: document.getElementById('magnet-input'),
+  addButton: document.querySelector('#add-form button[type="submit"]'),
   pickFile: document.getElementById('pick-file'),
   globalDown: document.getElementById('global-down'),
   globalUp: document.getElementById('global-up'),
@@ -20,6 +21,7 @@ const els = {
   video: document.getElementById('player-video'),
   audio: document.getElementById('player-audio'),
   image: document.getElementById('player-image'),
+  playerError: document.getElementById('player-error'),
   removeDialog: document.getElementById('remove-dialog'),
   removeName: document.getElementById('remove-name'),
   removeFiles: document.getElementById('remove-files'),
@@ -30,7 +32,14 @@ const els = {
 const state = {
   snapshot: { torrents: [], stats: {}, downloadPath: '' },
   selectedHash: null,
-  removeTarget: null
+  removeTarget: null,
+  // Ключи выполняющихся действий: 'add', 'pause', 'remove', 'file:3', ...
+  busy: new Set(),
+  // Инкрементальный рендер: узлы списка и ключ текущей карточки.
+  listNodes: new Map(),
+  listEmpty: false,
+  detailsKey: null,
+  detailRefs: null
 }
 
 /* ---------------- форматирование ---------------- */
@@ -113,52 +122,156 @@ function statusOf (torrent) {
   return { label: 'Загрузка', kind: 'down' }
 }
 
+/* ---------------- блокировка повторных действий ---------------- */
+
+function setBusy (key, value) {
+  if (value) state.busy.add(key)
+  else state.busy.delete(key)
+  syncBusy()
+}
+
+async function runBusy (key, task) {
+  if (state.busy.has(key)) return undefined
+  setBusy(key, true)
+  try {
+    return await task()
+  } finally {
+    setBusy(key, false)
+  }
+}
+
+function syncBusy () {
+  const refs = state.detailRefs
+  if (refs) {
+    refs.pause.disabled = state.busy.has('pause')
+    refs.folder.disabled = state.busy.has('folder')
+    refs.copy.disabled = state.busy.has('copy')
+    refs.remove.disabled = state.busy.has('remove')
+    if (refs.all) refs.all.disabled = state.busy.has('all')
+    for (const [index, fileRefs] of refs.files) {
+      fileRefs.checkbox.disabled = state.busy.has(`file:${index}`)
+    }
+  }
+  els.changeDir.disabled = state.busy.has('dir')
+  els.pickFile.disabled = state.busy.has('pick')
+  els.addButton.disabled = state.busy.has('add')
+  els.removeConfirm.disabled = state.busy.has('remove')
+}
+
 /* ---------------- рендер списка ---------------- */
+
+function createListItem () {
+  const el = document.createElement('li')
+  el.className = 'torrent-item'
+  el.innerHTML = `
+    <div class="row">
+      <span class="title"></span>
+      <span class="pct"></span>
+    </div>
+    <div class="bar"><span></span></div>
+    <div class="sub">
+      <span class="status"></span>
+      <span class="down"></span>
+      <span class="peers"></span>
+    </div>`
+  return {
+    el,
+    title: el.querySelector('.title'),
+    pct: el.querySelector('.pct'),
+    bar: el.querySelector('.bar'),
+    fill: el.querySelector('.bar span'),
+    status: el.querySelector('.status'),
+    down: el.querySelector('.down'),
+    peers: el.querySelector('.peers')
+  }
+}
+
+function updateListItem (node, torrent) {
+  node.el.dataset.hash = torrent.infoHash
+  node.el.classList.toggle('active', torrent.infoHash === state.selectedHash)
+  node.title.textContent = torrent.name
+  node.pct.textContent = fmtPercent(torrent.progress)
+  node.bar.className = `bar${torrent.done ? ' done' : (torrent.paused ? ' paused' : '')}`
+  node.fill.style.width = `${(torrent.progress * 100).toFixed(1)}%`
+  node.status.textContent = statusOf(torrent).label
+  node.down.textContent = `↓ ${fmtSpeed(torrent.downloadSpeed)}`
+  node.peers.textContent = `${torrent.numPeers} пир.`
+}
 
 function renderList () {
   const torrents = state.snapshot.torrents
   els.count.textContent = String(torrents.length)
 
   if (!torrents.length) {
+    if (state.listEmpty) return
     els.list.innerHTML = '<li class="torrent-item" style="cursor:default;color:#8b96ad;font-size:13px;padding:14px">' +
       'Список пуст. Добавьте magnet-ссылку или .torrent файл.</li>'
+    state.listEmpty = true
+    state.listNodes.clear()
     return
   }
+  if (state.listEmpty) {
+    els.list.innerHTML = ''
+    state.listEmpty = false
+  }
 
-  els.list.innerHTML = torrents.map(torrent => {
-    const active = torrent.infoHash === state.selectedHash ? ' active' : ''
-    const barClass = torrent.done ? 'done' : (torrent.paused ? 'paused' : '')
-    const status = statusOf(torrent)
-    return `
-      <li class="torrent-item${active}" data-hash="${escapeHtml(torrent.infoHash || '')}">
-        <div class="row">
-          <span class="title">${escapeHtml(torrent.name)}</span>
-          <span class="pct">${fmtPercent(torrent.progress)}</span>
-        </div>
-        <div class="bar ${barClass}"><span style="width:${(torrent.progress * 100).toFixed(1)}%"></span></div>
-        <div class="sub">
-          <span>${status.label}</span>
-          <span>↓ ${fmtSpeed(torrent.downloadSpeed)}</span>
-          <span>${torrent.numPeers} пир.</span>
-        </div>
-      </li>`
-  }).join('')
+  const seen = new Set()
+  let prev = null
+  for (const torrent of torrents) {
+    seen.add(torrent.infoHash)
+    let node = state.listNodes.get(torrent.infoHash)
+    if (!node) {
+      node = createListItem()
+      state.listNodes.set(torrent.infoHash, node)
+    }
+    updateListItem(node, torrent)
+
+    // Держим порядок узлов без пересборки всего списка.
+    const next = prev ? prev.nextSibling : els.list.firstChild
+    if (next !== node.el) els.list.insertBefore(node.el, next || null)
+    prev = node.el
+  }
+
+  for (const [hash, node] of state.listNodes) {
+    if (seen.has(hash)) continue
+    node.el.remove()
+    state.listNodes.delete(hash)
+  }
 }
 
 /* ---------------- рендер деталей ---------------- */
 
+function detailsSignature (torrent) {
+  const first = torrent.files[0]
+  const last = torrent.files[torrent.files.length - 1]
+  return `${torrent.infoHash}|${torrent.ready}|${torrent.files.length}|${first?.path || ''}|${last?.path || ''}`
+}
+
 function renderDetails () {
   const torrent = selectedTorrent()
   if (!torrent) {
+    if (state.detailsKey === 'empty') return
     els.details.innerHTML = `
       <div class="empty">
         <div class="big">↓</div>
         <div>Выберите торрент слева или добавьте новый</div>
         <div>Поддерживаются <code>magnet:</code> ссылки, <code>.torrent</code> файлы и drag &amp; drop</div>
       </div>`
+    state.detailsKey = 'empty'
+    state.detailRefs = null
     return
   }
 
+  const key = detailsSignature(torrent)
+  if (key !== state.detailsKey) {
+    els.details.innerHTML = detailsHtml(torrent)
+    state.detailRefs = collectDetailRefs()
+    state.detailsKey = key
+  }
+  updateDetails(torrent)
+}
+
+function detailsHtml (torrent) {
   const status = statusOf(torrent)
   const selectedCount = torrent.files.filter(file => file.selected).length
   const allSelected = torrent.files.length > 0 && selectedCount === torrent.files.length
@@ -176,7 +289,7 @@ function renderDetails () {
         </div>
       </td>
       <td class="num">${fmtBytes(file.length)}</td>
-      <td class="num">${fmtPercent(file.progress)}</td>
+      <td class="num" data-ref="file-progress">${fmtPercent(file.progress)}</td>
     </tr>`).join('')
 
   const filesBlock = torrent.files.length
@@ -193,16 +306,17 @@ function renderDetails () {
        </table>`
     : '<div style="color:#8b96ad;font-size:13px">Метаданные ещё не получены — список файлов появится после обмена с пирами.</div>'
 
-  els.details.innerHTML = `
+  return `
     <div class="detail-head">
       <div style="min-width:0">
         <div class="detail-title">${escapeHtml(torrent.name)}</div>
         <div class="detail-sub">
-          <span>${status.label}</span>
+          <span data-ref="status">${status.label}</span>
           ${torrent.infoHash ? `<span><code>${escapeHtml(torrent.infoHash)}</code></span>` : ''}
           <span>${torrent.files.length} ${plural(torrent.files.length, 'файл', 'файла', 'файлов')}</span>
           ${torrent.comment ? `<span>${escapeHtml(torrent.comment)}</span>` : ''}
         </div>
+        <div class="detail-path" data-ref="path" title=""></div>
       </div>
       <div class="detail-actions">
         <button class="btn small" data-action="pause">${torrent.paused ? 'Продолжить' : 'Пауза'}</button>
@@ -213,32 +327,102 @@ function renderDetails () {
     </div>
 
     <div class="progress-row">
-      <div class="bar ${torrent.done ? 'done' : ''}"><span style="width:${(torrent.progress * 100).toFixed(1)}%"></span></div>
-      <div class="pct">${fmtPercent(torrent.progress)}</div>
+      <div class="bar${torrent.done ? ' done' : ''}" data-ref="progress-bar"><span data-ref="progress-fill" style="width:${(torrent.progress * 100).toFixed(1)}%"></span></div>
+      <div class="pct" data-ref="progress-pct">${fmtPercent(torrent.progress)}</div>
     </div>
 
     <div class="meta-grid">
-      ${metaCard('Размер', fmtBytes(torrent.length))}
-      ${metaCard('Скачано', fmtBytes(torrent.downloaded))}
-      ${metaCard('Загрузка', fmtSpeed(torrent.downloadSpeed))}
-      ${metaCard('Отдача', fmtSpeed(torrent.uploadSpeed))}
-      ${metaCard('Пиры', String(torrent.numPeers))}
-      ${metaCard('Осталось', torrent.done ? '—' : fmtEta(torrent.timeRemaining))}
+      ${metaCard('Размер', fmtBytes(torrent.length), 'size')}
+      ${metaCard('Скачано', fmtBytes(torrent.downloaded), 'downloaded')}
+      ${metaCard('Загрузка', fmtSpeed(torrent.downloadSpeed), 'down-speed')}
+      ${metaCard('Отдача', fmtSpeed(torrent.uploadSpeed), 'up-speed')}
+      ${metaCard('Пиры', String(torrent.numPeers), 'peers')}
+      ${metaCard('Осталось', torrent.done ? '—' : fmtEta(torrent.timeRemaining), 'eta')}
     </div>
 
     <div class="section-title">
       <span>Файлы</span>
-      <span>${selectedCount} из ${torrent.files.length} выбрано</span>
+      <span data-ref="selected-count">${selectedCount} из ${torrent.files.length} выбрано</span>
     </div>
     ${filesBlock}
   `
-
-  const allBox = els.details.querySelector('#files-all')
-  if (allBox) allBox.indeterminate = selectedCount > 0 && selectedCount < torrent.files.length
 }
 
-function metaCard (key, value) {
-  return `<div class="meta-card"><div class="k">${key}</div><div class="v">${value}</div></div>`
+function collectDetailRefs () {
+  const query = selector => els.details.querySelector(selector)
+  const refs = {
+    status: query('[data-ref="status"]'),
+    path: query('[data-ref="path"]'),
+    pause: query('[data-action="pause"]'),
+    folder: query('[data-action="folder"]'),
+    copy: query('[data-action="copy"]'),
+    remove: query('[data-action="remove"]'),
+    progressBar: query('[data-ref="progress-bar"]'),
+    progressFill: query('[data-ref="progress-fill"]'),
+    progressPct: query('[data-ref="progress-pct"]'),
+    size: query('[data-ref="size"]'),
+    downloaded: query('[data-ref="downloaded"]'),
+    downSpeed: query('[data-ref="down-speed"]'),
+    upSpeed: query('[data-ref="up-speed"]'),
+    peers: query('[data-ref="peers"]'),
+    eta: query('[data-ref="eta"]'),
+    selectedCount: query('[data-ref="selected-count"]'),
+    all: query('#files-all'),
+    files: new Map()
+  }
+
+  for (const checkbox of els.details.querySelectorAll('input[data-file-index]')) {
+    const index = Number(checkbox.dataset.fileIndex)
+    const row = checkbox.closest('tr')
+    refs.files.set(index, {
+      checkbox,
+      name: row.querySelector('.txt'),
+      progress: row.querySelector('[data-ref="file-progress"]')
+    })
+  }
+  return refs
+}
+
+function updateDetails (torrent) {
+  const refs = state.detailRefs
+  if (!refs) return
+
+  refs.status.textContent = statusOf(torrent).label
+  refs.pause.textContent = torrent.paused ? 'Продолжить' : 'Пауза'
+  refs.progressBar.className = `bar${torrent.done ? ' done' : ''}`
+  refs.progressFill.style.width = `${(torrent.progress * 100).toFixed(1)}%`
+  refs.progressPct.textContent = fmtPercent(torrent.progress)
+  refs.path.textContent = torrent.path || '—'
+  refs.path.title = torrent.path || ''
+
+  refs.size.textContent = fmtBytes(torrent.length)
+  refs.downloaded.textContent = fmtBytes(torrent.downloaded)
+  refs.downSpeed.textContent = fmtSpeed(torrent.downloadSpeed)
+  refs.upSpeed.textContent = fmtSpeed(torrent.uploadSpeed)
+  refs.peers.textContent = String(torrent.numPeers)
+  refs.eta.textContent = torrent.done ? '—' : fmtEta(torrent.timeRemaining)
+
+  const selectedCount = torrent.files.filter(file => file.selected).length
+  refs.selectedCount.textContent = `${selectedCount} из ${torrent.files.length} выбрано`
+  if (refs.all && !state.busy.has('all')) {
+    refs.all.checked = torrent.files.length > 0 && selectedCount === torrent.files.length
+    refs.all.indeterminate = selectedCount > 0 && selectedCount < torrent.files.length
+  }
+
+  for (const [index, fileRefs] of refs.files) {
+    const file = torrent.files[index]
+    if (!file) continue
+    if (!state.busy.has(`file:${index}`)) fileRefs.checkbox.checked = file.selected
+    fileRefs.name.classList.toggle('dim', !file.selected)
+    const progress = fmtPercent(file.progress)
+    if (fileRefs.progress.textContent !== progress) fileRefs.progress.textContent = progress
+  }
+
+  syncBusy()
+}
+
+function metaCard (key, value, ref = '') {
+  return `<div class="meta-card"><div class="k">${key}</div><div class="v"${ref ? ` data-ref="${ref}"` : ''}>${value}</div></div>`
 }
 
 /* ---------------- общий рендер ---------------- */
@@ -269,14 +453,16 @@ function render () {
 /* ---------------- действия ---------------- */
 
 async function addTorrent (payload) {
-  const result = await api.add(payload)
-  if (!result.ok) {
-    toast(result.error || 'Не удалось добавить торрент', 'error')
-    return
-  }
-  toast('Торрент добавлен', 'success')
-  if (result.infoHash) state.selectedHash = result.infoHash
-  await refresh()
+  return runBusy('add', async () => {
+    const result = await api.add(payload)
+    if (!result.ok) {
+      toast(result.error || 'Не удалось добавить торрент', 'error')
+      return
+    }
+    toast('Торрент добавлен', 'success')
+    if (result.infoHash) state.selectedHash = result.infoHash
+    await refresh()
+  })
 }
 
 async function refresh () {
@@ -286,7 +472,7 @@ async function refresh () {
 
 async function addFromInput () {
   const value = els.input.value.trim()
-  if (!value) return
+  if (!value || state.busy.has('add')) return
   els.input.value = ''
 
   if (/\.torrent$/i.test(value) && !value.startsWith('magnet:')) {
@@ -303,21 +489,35 @@ els.form.addEventListener('submit', event => {
   addFromInput()
 })
 
-els.pickFile.addEventListener('click', async () => {
+els.pickFile.addEventListener('click', () => runBusy('pick', async () => {
   const result = await api.pickTorrentFile()
   if (!result.ok) return
   for (const filePath of result.filePaths) {
     await addTorrent({ filePath })
   }
-})
+}))
 
-els.changeDir.addEventListener('click', async () => {
+els.changeDir.addEventListener('click', () => runBusy('dir', async () => {
   const result = await api.pickDownloadDir()
-  if (result.ok) {
-    toast(`Папка загрузок: ${result.downloadPath}`, 'success')
-    await refresh()
+  if (!result.ok) {
+    if (result.error) toast(result.error, 'error')
+    return
   }
-})
+  if (result.move) {
+    const { moved, skipped } = result.move
+    if (moved.length) toast(`Перенесено торрентов: ${moved.length}`, 'success')
+    if (skipped.length) {
+      const first = skipped[0]
+      toast(`Не перенесено: ${skipped.length} — ${first.name}: ${first.reason}`, 'error')
+    }
+    if (!moved.length && !skipped.length) {
+      toast(`Новые торренты будут качаться в ${result.downloadPath}`, 'success')
+    }
+  } else {
+    toast(`Новые торренты будут качаться в ${result.downloadPath}`, 'success')
+  }
+  await refresh()
+}))
 
 els.list.addEventListener('click', event => {
   const item = event.target.closest('.torrent-item[data-hash]')
@@ -338,27 +538,38 @@ els.details.addEventListener('click', async event => {
   }
 
   const actionButton = event.target.closest('[data-action]')
-  if (!actionButton) return
+  if (!actionButton || actionButton.disabled) return
 
   const action = actionButton.dataset.action
 
   if (action === 'pause') {
-    await api.setPaused({ infoHash: torrent.infoHash, paused: !torrent.paused })
-    await refresh()
+    await runBusy('pause', async () => {
+      const result = await api.setPaused({ infoHash: torrent.infoHash, paused: !torrent.paused })
+      if (!result.ok) toast(result.error || 'Не удалось изменить состояние', 'error')
+      await refresh()
+    })
   }
 
   if (action === 'folder') {
-    const result = await api.openFolder(torrent.infoHash)
-    if (!result.ok) toast(result.error || 'Не удалось открыть папку', 'error')
+    await runBusy('folder', async () => {
+      const result = await api.openFolder(torrent.infoHash)
+      if (!result.ok) toast(result.error || 'Не удалось открыть папку', 'error')
+    })
   }
 
   if (action === 'copy') {
-    try {
-      await navigator.clipboard.writeText(torrent.magnetURI)
-      toast('Magnet-ссылка скопирована', 'success')
-    } catch {
-      toast('Не удалось скопировать ссылку', 'error')
+    if (!torrent.magnetURI) {
+      toast('Magnet-ссылка ещё не готова', 'error')
+      return
     }
+    await runBusy('copy', async () => {
+      try {
+        await navigator.clipboard.writeText(torrent.magnetURI)
+        toast('Magnet-ссылка скопирована', 'success')
+      } catch {
+        toast('Не удалось скопировать ссылку', 'error')
+      }
+    })
   }
 
   if (action === 'remove') {
@@ -374,18 +585,22 @@ els.details.addEventListener('change', async event => {
   if (!torrent) return
 
   if (event.target.id === 'files-all') {
-    const result = await api.setAllFilesSelected({ infoHash: torrent.infoHash, selected: event.target.checked })
-    if (!result.ok) toast(result.error || 'Не удалось изменить выбор файлов', 'error')
-    await refresh()
+    await runBusy('all', async () => {
+      const result = await api.setAllFilesSelected({ infoHash: torrent.infoHash, selected: event.target.checked })
+      if (!result.ok) toast(result.error || 'Не удалось изменить выбор файлов', 'error')
+      await refresh()
+    })
     return
   }
 
   const checkbox = event.target.closest('input[data-file-index]')
   if (!checkbox) return
   const index = Number(checkbox.dataset.fileIndex)
-  const result = await api.setFileSelected({ infoHash: torrent.infoHash, index, selected: checkbox.checked })
-  if (!result.ok) toast(result.error || 'Не удалось изменить выбор файла', 'error')
-  await refresh()
+  await runBusy(`file:${index}`, async () => {
+    const result = await api.setFileSelected({ infoHash: torrent.infoHash, index, selected: checkbox.checked })
+    if (!result.ok) toast(result.error || 'Не удалось изменить выбор файла', 'error')
+    await refresh()
+  })
 })
 
 els.removeCancel.addEventListener('click', () => {
@@ -393,27 +608,57 @@ els.removeCancel.addEventListener('click', () => {
   state.removeTarget = null
 })
 
-els.removeConfirm.addEventListener('click', async () => {
+els.removeConfirm.addEventListener('click', () => runBusy('remove', async () => {
   const target = state.removeTarget
+  const deleteFiles = els.removeFiles.checked
   els.removeDialog.close()
   state.removeTarget = null
   if (!target) return
-  const result = await api.remove({ infoHash: target.infoHash, deleteFiles: els.removeFiles.checked })
+  const result = await api.remove({ infoHash: target.infoHash, deleteFiles })
   if (!result.ok) {
     toast(result.error || 'Не удалось удалить торрент', 'error')
     return
   }
-  toast(els.removeFiles.checked ? 'Торрент и файлы удалены' : 'Торрент удалён из списка', 'success')
+  toast(deleteFiles ? 'Торрент и файлы удалены' : 'Торрент удалён из списка', 'success')
   await refresh()
-})
+}))
 
 /* ---------------- плеер ---------------- */
+
+const PLAYER_ERRORS = {
+  1: 'загрузка прервана',
+  2: 'ошибка сети — поток недоступен',
+  3: 'поток повреждён или формат не поддерживается',
+  4: 'формат файла не поддерживается'
+}
+
+function showPlayerError (message) {
+  els.playerError.textContent = message
+  els.playerError.classList.remove('hidden')
+}
+
+function hidePlayerError () {
+  els.playerError.textContent = ''
+  els.playerError.classList.add('hidden')
+}
+
+function onMediaError (media, reason) {
+  // При закрытии плеера src снимается и тоже может прийти error — игнорируем.
+  if (els.player.classList.contains('hidden') || !media.getAttribute('src')) return
+  const detail = reason || 'не удалось загрузить поток'
+  showPlayerError(
+    `Не удалось воспроизвести файл: ${detail}. ` +
+    'Возможно, файл ещё не скачан или кодек не поддерживается. ' +
+    'Дождитесь загрузки или откройте файл в системном плеере через «Папка».'
+  )
+}
 
 function openPlayer (file, torrent) {
   els.playerTitle.textContent = `${torrent.name} — ${file.name}`
   els.video.classList.add('hidden')
   els.audio.classList.add('hidden')
   els.image.classList.add('hidden')
+  hidePlayerError()
 
   const target = file.media && /\.(mp3|flac|wav|m4a|aac|opus|oga|weba)$/i.test(file.name)
     ? els.audio
@@ -426,12 +671,23 @@ function openPlayer (file, torrent) {
 
 function closePlayer () {
   els.player.classList.add('hidden')
+  hidePlayerError()
   for (const media of [els.video, els.audio, els.image]) {
     media.pause?.()
     media.removeAttribute('src')
     media.load?.()
   }
 }
+
+els.video.addEventListener('error', () => {
+  onMediaError(els.video, els.video.error ? PLAYER_ERRORS[els.video.error.code] : null)
+})
+els.audio.addEventListener('error', () => {
+  onMediaError(els.audio, els.audio.error ? PLAYER_ERRORS[els.audio.error.code] : null)
+})
+els.image.addEventListener('error', () => {
+  onMediaError(els.image, 'файл ещё не скачан или поток недоступен')
+})
 
 els.playerClose.addEventListener('click', closePlayer)
 els.player.addEventListener('click', event => {

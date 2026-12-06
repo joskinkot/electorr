@@ -6,7 +6,7 @@ function subscribe (channel, callback) {
   return () => ipcRenderer.removeListener(channel, handler)
 }
 
-contextBridge.exposeInMainWorld('torr', {
+contextBridge.exposeInMainWorld('torring', {
   getState: () => ipcRenderer.invoke('app:state'),
   snapshot: () => ipcRenderer.invoke('torrents:snapshot'),
   add: payload => ipcRenderer.invoke('torrents:add', payload),

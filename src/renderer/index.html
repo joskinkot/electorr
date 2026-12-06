@@ -4,12 +4,12 @@
   <meta charset="utf-8">
   <meta http-equiv="Content-Security-Policy"
         content="default-src 'self'; img-src 'self' data: http://127.0.0.1:*; media-src 'self' http://127.0.0.1:* blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' http://127.0.0.1:*">
-  <title>torr</title>
+  <title>torring</title>
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
   <header class="topbar">
-    <div class="brand"><span class="brand-dot"></span>torr</div>
+    <div class="brand"><span class="brand-dot"></span>torring</div>
 
     <form id="add-form" class="add-form" autocomplete="off">
       <input id="magnet-input" type="text" spellcheck="false"
@@ -34,7 +34,7 @@
       <ul id="torrent-list" class="torrent-list"></ul>
       <div class="sidebar-foot">
         <div class="path-row">
-          <span class="path-label">Загрузки</span>
+          <span class="path-label" title="Папка для новых торрентов">Новые загрузки</span>
           <button id="change-dir" class="link">изменить</button>
         </div>
         <div id="download-path" class="path-value">—</div>
@@ -59,6 +59,7 @@
       <video id="player-video" class="player-media hidden" controls autoplay></video>
       <audio id="player-audio" class="player-media hidden" controls autoplay></audio>
       <img id="player-image" class="player-media hidden" alt="">
+      <div id="player-error" class="player-error hidden"></div>
     </div>
   </div>
 

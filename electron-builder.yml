@@ -1,0 +1,42 @@
+appId: io.torring.app
+productName: torring
+copyright: Copyright © 2026 torring
+
+directories:
+  output: dist
+  buildResources: build
+
+files:
+  - package.json
+  - src/**/*
+  - "!src/types/**"
+  - "!**/*.map"
+
+asar: true
+
+# Нативные аддоны должны лежать вне asar: их грузит Node/Electron через dlopen.
+asarUnpack:
+  - "**/*.node"
+  - node_modules/node-datachannel/**
+  - node_modules/utp-native/**
+
+# Все нативные аддоны используют N-API и приходят с prebuild-бинарниками.
+# Пересборка через node-gyp требует Python/VS Build Tools, поэтому выключена.
+npmRebuild: false
+buildDependenciesFromSource: false
+
+win:
+  target:
+    - target: dir
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+  # Portable-сборка распаковывается во временную папку, реальный путь к exe
+  # приложение получает через PORTABLE_EXECUTABLE_DIR.
+  icon: icon.ico
+  artifactName: ${productName}-${version}-${arch}.${ext}
+
+portable:
+  artifactName: ${productName}-${version}-portable.${ext}
